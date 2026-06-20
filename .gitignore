@@ -1,0 +1,11 @@
+# Secrets -- never commit your real Telegram credentials.
+config.json
+
+# Local state -- machine-specific, not something to version control.
+notified_log.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
