@@ -1,109 +1,21 @@
-# Campsite Availability Checker (campscan.py + camply)
+# campscan.py
 
-Since I can't install or run `camply` from this sandbox (no outbound network
-access here), **you'll run these scripts locally** where you have internet
-access. Everything below is written against camply's documented CLI and
-Python interfaces.
+Checks ReserveCalifornia campsite availability by hitting the same undocumented
+grid-search endpoint the website itself uses — the same one camply calls
+internally. Unlike camply, this exposes the `Lock` field, which tells you when
+a pending cancellation will become bookable (the lock icon you see on the site).
 
-## Setup
+## Site statuses
 
-```bash
-pip install camply
-```
+| Status | Meaning |
+|---|---|
+| **OPEN** | Bookable right now |
+| **PENDING UNLOCK** | A cancellation held until a specific timestamp; becomes bookable at 8am on the unlock date |
+| **BOOKED** | Genuinely reserved, no unlock coming |
+| **BLOCKED** | Closed by the park (maintenance/closure), not a guest booking |
 
-(Use `pip install camply --break-system-packages` if you're on a system
-that blocks global pip installs, or better, install into a virtualenv:)
-
-```bash
-python -m venv venv
-source venv/bin/activate    # on Windows: venv\Scripts\activate
-pip install camply
-```
-
-## Your IDs (corrected)
-
-Your original lookup:
-
-```
-camply campgrounds --provider ReserveCalifornia --search "Crystal Cove"
-
-⛰  Crystal Cove SP Beach Cottages (#634)     - 🏕  Beach Cottages (#757)
-⛰  Crystal Cove SP Moro Campground (#635)    - 🏕  Deer Canyon (#2157)
-⛰  Crystal Cove SP Moro Campground (#635)    - 🏕  Lower Moro Campground (#2159)
-⛰  Crystal Cove SP Moro Campground (#635)    - 🏕  Moro Campground (#447)
-⛰  Crystal Cove SP Moro Campground (#635)    - 🏕  Upper Moro Campground (#2158)
-```
-
-The `⛰` line is the **recreation area** (the park-level grouping); the `🏕`
-line is the **campground/facility** you actually search against. So:
-
-- **635** = recreation area ID for "Crystal Cove SP Moro Campground" (the park)
-- **447** = facility ID for "Moro Campground" specifically — one of four
-  sibling campgrounds in that recreation area (others: Deer Canyon #2157,
-  Lower Moro #2159, Upper Moro #2158)
-
-`check_availability.py` now correctly searches **447**, not 635. (Our first
-attempt searched 635 with `campsites=[447]`, treating 447 as if it were an
-individual site number — that's what caused the `AttributeError` crash, since
-447 was never a valid site ID under facility 635 in the first place.)
-
-If you want individual *site* numbers within Moro Campground (e.g. site "12"
-or "A4", the literal numbered spots you'd pick when booking), list them with:
-
-```bash
-camply list-campsites --campground 447 --provider ReserveCalifornia
-```
-
-Then put any specific ones you care about into `SITE_NAMES_OF_INTEREST` in
-the script (as strings, matching exactly how they're printed).
-
-### Known issue: pinning to a specific campsite ID can crash
-
-Passing campsite IDs directly into camply's `campsites=` argument triggers a
-metadata lookup (`validate_campsites` → `get_campsite_metadata` →
-`get_campsites_per_facility`) that has been observed to crash with:
-
-```
-AttributeError: 'NoneType' object has no attribute 'values'
-```
-
-for at least one facility. If this happens again (even with the corrected ID
-447), leave `CAMPSITE_IDS = []` — this searches the whole campground through
-the normal grid-search endpoint, which doesn't hit that metadata call — and
-use `SITE_NAMES_OF_INTEREST` to filter the results afterward instead.
-
-## Two scripts now: camply vs. raw API
-
-- **`check_availability.py`** — uses camply. Good general-purpose search, but
-  reports a site as available/not-available only. It silently discards a
-  field the real API returns: `Lock`, which tells you when a pending
-  cancellation will unlock (the lock icon you see on the website).
-
-- **`campscan.py`** — bypasses camply and talks directly to
-  ReserveCalifornia's underlying grid-search endpoint, the same one camply
-  and the website itself use internally. This exposes the `Lock` data so
-  you can see:
-    - **OPEN** — bookable right now
-    - **PENDING UNLOCK** — a cancellation that's locked but will become
-      bookable at a specific timestamp (the lock icon)
-    - **BOOKED** — genuinely reserved, no unlock coming
-    - **BLOCKED** — closed by the park (maintenance/closure), not a guest booking
-
-**`campscan.py` is the one you'll actually want to run regularly** —
-it now checks multiple facilities at once (Crystal Cove, San Elijo, South
-Carlsbad), optionally restricts results to Premium sites per facility, sends
-Telegram notifications, and can loop on an interval. Everything below is
-about this script.
-
-### Important: this is an unofficial, undocumented endpoint
-
-This isn't a published developer API — it's the private endpoint
-ReserveCalifornia's own website calls, found via browser network inspection.
-It could change or break without notice (it already has moved hosts once —
-see the comment block at the top of `campscan.py` for the saga),
-and there's no published rate limit, so don't hammer it. The built-in
-`--scan-interval` looping (below) is meant for hours-apart checks, not
-tight polling.
+Non-8am PENDING UNLOCKs are treated as BOOKED — experience shows these are
+false positives that never actually open.
 
 ## Setup
 
@@ -111,87 +23,183 @@ tight polling.
 pip install requests
 ```
 
-### Configuring Telegram notifications
+Or into a virtualenv (recommended):
 
-Telegram credentials live in a local `config.json` file, **not** in the
-script itself, so the script can be safely checked into source control
-without leaking your bot token.
+```bash
+python -m venv .venv
+source .venv/bin/activate    # Windows: .venv\Scripts\activate
+pip install requests
+```
 
-1. Copy the template: `cp config.json.example config.json` (or just copy/
-   paste it by hand on Windows).
-2. Fill in both values:
-   ```json
-   {
-     "telegram_bot_token": "123456789:ABCdefGHIjklmNOPQrstUVwxyz",
-     "telegram_chat_id": "987654321"
-   }
-   ```
-   - **Bot token:** message `@BotFather` in Telegram, send `/newbot`,
-     follow the prompts.
-   - **Chat ID:** send your new bot any message yourself (it can't message
-     you first), then visit
-     `https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates` in a browser and
-     look for `"chat":{"id": ...}` in the response.
-3. `config.json` is already in `.gitignore`, so it won't get committed.
+## Configuration (config.json)
 
-If `config.json` doesn't exist (or has blank values), the script just skips
-notifications and prints results to the console only — nothing breaks.
+Notification credentials and enable/disable flags live in `config.json`,
+not in the script, so the script can be safely checked into source control.
+
+```bash
+cp config.json.example config.json
+```
+
+Then fill in the values you want. All fields are optional — omit or leave
+blank any target you don't use, and set its `_enabled` flag to `false` to
+disable it without removing credentials.
+
+```json
+{
+  "telegram_bot_token": "123456789:ABCdefGHIjklmNOPQrstUVwxyz",
+  "telegram_chat_id":   "987654321",
+  "telegram_enabled":   true,
+
+  "discord_webhook_url":              "https://discord.com/api/webhooks/...",
+  "discord_alerts_enabled":           true,
+
+  "discord_daily_summary_webhook_url": "https://discord.com/api/webhooks/...",
+  "discord_daily_summary_enabled":     true
+}
+```
+
+`config.json` is gitignored. If it doesn't exist or has blank values the
+script runs normally and prints results to the console only.
+
+### Setting up Telegram
+
+1. Message `@BotFather` in Telegram, send `/newbot`, follow the prompts.
+   You'll receive a token like `123456789:ABCdefGHIjklmNOPQrstUVwxyz`.
+2. Send your new bot any message (bots can't initiate conversations).
+3. Visit `https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates` in a browser
+   and look for `"chat":{"id": ...}` — that's your chat ID.
+
+### Setting up Discord
+
+Create an **Incoming Webhook** in each channel's settings
+(Edit Channel → Integrations → Webhooks → New Webhook) and paste the full
+URL into the corresponding config key.
+
+- `discord_webhook_url` → your **campscan-alerts** channel
+- `discord_daily_summary_webhook_url` → your **campscan-daily-summaries** channel
 
 ## Editing your search criteria
 
 At the top of `campscan.py`:
 
-- **`FACILITIES`** — list of `(facility_id, label, premium_only)` tuples.
-  Add/remove/comment-out entries to change what gets checked.
-- **`SITE_NAMES_OF_INTEREST`** — optional list of specific site short-names
-  (e.g. `["12", "33"]`) to narrow results further, across all facilities.
-  Leave empty to see every site.
-- **`ONLY_SHOW_ACTIONABLE`** — `True` hides BOOKED/BLOCKED noise and only
-  prints OPEN/PENDING UNLOCK nights (and only those get notified about).
-  Set `False` to see the full status of every night, for debugging.
-- **`RENOTIFY_ON_STATUS_CHANGE`** — `True` (default) re-notifies if a site's
-  status changes after you've already been told about it (e.g. PENDING
-  UNLOCK → OPEN). `False` means each site/date combo is only ever notified
-  about once, period.
+**`FACILITIES`** — list of `(facility_id, label, premium_only, park_id)` tuples.
+Add, remove, or comment out entries to change what gets checked.
+
+```python
+FACILITIES = [
+    (447, "Crystal Cove SP — Moro Campground", False, 635),
+    (665, "San Elijo SB — Middle Section",     True,  709),
+    ...
+]
+```
+
+- `facility_id` — the campground ID (the `🏕` number from the camply lookup below)
+- `label` — display name used in console output and notifications
+- `premium_only` — if `True`, only sites whose `Name` field contains "Premium"
+  are reported. Overridable per-run with `--all-sites`.
+- `park_id` — the recreation area ID (the `⛰` number); used to build the
+  booking URL in notifications
+
+**`SITE_NAMES_OF_INTEREST`** — optional list of specific site short-names
+(e.g. `["12", "33"]`) to narrow results within any facility. Leave empty to
+see every site. Note: site numbers can repeat across facilities, so if you
+need to target one park specifically, comment out the others in `FACILITIES`.
+
+**`ONLY_SHOW_ACTIONABLE`** — `True` (default) hides BOOKED/BLOCKED nights and
+only prints OPEN/PENDING UNLOCK. Set `False` to see every night's status
+(useful for debugging).
+
+**`RENOTIFY_ON_STATUS_CHANGE`** — `True` (default) re-notifies when a site's
+status changes after you've already been alerted (e.g. PENDING UNLOCK → OPEN).
+`False` means each site/date combo is only ever notified about once.
 
 ## Running it
 
-**Interactive, one-shot** (prompts for dates):
+**Interactive one-shot** (prompts for dates):
 ```bash
 python campscan.py
 ```
 
-**Non-interactive, one-shot** (for scripting/testing):
+**Non-interactive one-shot:**
 ```bash
 python campscan.py --start-date 08-01-2026 --end-date 08-08-2026
 ```
 
-**Looping, e.g. every 2 hours** (runs until you press Ctrl+C):
+**Looping on an interval** (runs until Ctrl+C):
 ```bash
 python campscan.py --start-date 08-01-2026 --end-date 08-08-2026 --scan-interval 120
 ```
-`--scan-interval` is in **minutes**. This has to run in a terminal window
-(or `screen`/`tmux`/`nohup ... &` on Mac/Linux) that stays open/running —
-closing the window kills the loop.
+`--scan-interval` is in **minutes**. Requires `--start-date`/`--end-date`
+(no one's there to answer the interactive prompt every cycle).
 
-## How deduplication works
+### CLI flags
 
-Each run writes to `notified_log.json` (also gitignored — it's local state,
-not something to version control), tracking which `(park, site, date)`
-combos you've already been told about and their last known status. On
-every run, only genuinely new or changed hits get sent to Telegram — the
-console output still shows everything found, but Telegram won't repeat
-itself every interval for an opening you already know about.
+| Flag | Default | Description |
+|---|---|---|
+| `--start-date MM-DD-YYYY` | — | Start of date range. Must pair with `--end-date`. |
+| `--end-date MM-DD-YYYY` | — | End of date range. Must pair with `--start-date`. |
+| `--scan-interval N` | — | Re-run every N minutes. Requires both date flags. |
+| `--weekends-only` | off | Only check Friday and Saturday nights. Weeknights are skipped and excluded from the scanned-night count. |
+| `--all-sites` | off | Ignore each facility's `premium_only` flag and show all sites. |
+
+## Notifications
+
+Alerts fire whenever a genuinely new or changed hit is found. Both Telegram
+and Discord receive the same message content. Discord hyperlinks use markdown
+(`[text](url)`); Telegram uses HTML. Each facility label links directly to
+its booking page on ReserveCalifornia.
+
+### Daily summary
+
+In looping mode, a daily summary is sent once per day at or after **9pm local
+time**. It lists every site that unlocks **tomorrow at 8am** and was seen
+during today's runs — giving you a heads-up on what to book in the morning.
+
+- Telegram: same channel as regular alerts
+- Discord: goes to `campscan-daily-summaries` (separate from `campscan-alerts`)
+
+The timing isn't exact — the summary fires on the first loop iteration that
+completes at or after 9pm, so the worst-case delay is one full scan interval.
+
+## Deduplication
+
+Each run writes to `notified_log.json` (gitignored — local state only),
+tracking which `(facility, site, date)` combos have already been notified
+and their last known status. Only genuinely new or changed hits trigger
+notifications. Console output always shows everything found.
 
 Delete `notified_log.json` any time to reset and get notified about
 everything currently open again.
 
-## Possible next steps
+## Finding facility and park IDs
 
-- Run this as a background service (systemd timer, a Docker container,
-  etc.) instead of a foreground terminal loop, so it survives reboots /
-  closed terminals without needing Task Scheduler specifically.
-- Drop down further into the raw API if you need filtering beyond what's
-  here (e.g. specific site attributes like "ocean view" -- would need
-  checking whether the grid response exposes that, since right now we only
-  use Name/ShortName/Slices).
+Use camply to look up IDs by name:
+
+```bash
+camply campgrounds --provider ReserveCalifornia --search "crystal cove"
+```
+
+```
+⛰  Crystal Cove SP Moro Campground (#635) - 🏕  Moro Campground (#447)
+⛰  Crystal Cove SP Moro Campground (#635) - 🏕  Deer Canyon (#2157)
+...
+```
+
+The `⛰` number is the **park_id** (recreation area). The `🏕` number is the
+**facility_id** (the campground you search against). Both go into the
+`FACILITIES` tuple.
+
+To list individual site names within a campground:
+
+```bash
+camply list-campsites --campground 447 --provider ReserveCalifornia
+```
+
+## Important: unofficial API
+
+This hits a private endpoint that ReserveCalifornia's own frontend uses,
+found via browser network inspection. It is not a published developer API —
+it could change or break without notice (it already moved hosts once in
+Oct 2025; see the comment block at the top of `campscan.py` for details).
+There's no published rate limit, so don't poll aggressively.
+`--scan-interval` is intended for hours-apart checks, not tight loops.

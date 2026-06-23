@@ -46,6 +46,7 @@ from typing import Optional
 import argparse
 import json
 import os
+import re
 import time
 
 import requests
@@ -55,18 +56,19 @@ import requests
 # -----------------------------------------------------------------------------
 
 FACILITIES = [
-    # (facility_id, label, premium_only)
+    # (facility_id, label, premium_only, park_id)
     # premium_only=True restricts results to sites whose Name contains
     # "Premium" (confirmed real example: "Premium Campsite #161"). Crystal
     # Cove doesn't get this filter; San Elijo and Carlsbad do, per request.
-    (447, "Crystal Cove SP — Moro Campground", False),
-    (665, "San Elijo SB — Middle Section (sites 1-39, 93-128)", True),
-    (666, "San Elijo SB — Northern Section (sites 130-171)", True),
-    (670, "San Elijo SB — Southern Section (sites 40-92)", True),
-    (708, "South Carlsbad SB — Northern End (sites 1-34, 103-130)", True),
-    (715, "South Carlsbad SB — Northern End (sites 35-102)", True),
-    (714, "South Carlsbad SB — Southern End (sites 131-152, 188-223)", True),
-    (712, "South Carlsbad SB — Southern End (sites 153-187)", True),
+    # park_id is used to build the ReserveCalifornia booking URL.
+    (447, "Crystal Cove SP — Moro Campground", False, 635),
+    (665, "San Elijo SB — Middle Section (sites 1-39, 93-128)", True, 709),
+    (666, "San Elijo SB — Northern Section (sites 130-171)", True, 709),
+    (670, "San Elijo SB — Southern Section (sites 40-92)", True, 709),
+    (708, "South Carlsbad SB — Northern End (sites 1-34, 103-130)", True, 720),
+    (715, "South Carlsbad SB — Northern End (sites 35-102)", True, 720),
+    (714, "South Carlsbad SB — Southern End (sites 131-152, 188-223)", True, 720),
+    (712, "South Carlsbad SB — Southern End (sites 153-187)", True, 720),
 ]
 
 # Default date range (used if you just hit Enter at the prompts when running
@@ -150,13 +152,15 @@ REQUEST_HEADERS = {
 TELEGRAM_API_URL_TEMPLATE = "https://api.telegram.org/bot{token}/sendMessage"
 
 
-def load_telegram_config(path: str = CONFIG_PATH) -> tuple:
+def load_notification_config(path: str = CONFIG_PATH) -> tuple:
     """
-    Loads {"telegram_bot_token": "...", "telegram_chat_id": "..."} from a
-    local JSON config file (kept out of source control -- see README). If
-    the file is missing or either key is blank/absent, returns (None, None)
-    and notifications are simply skipped elsewhere; this is not an error,
-    since Telegram is optional.
+    Loads notification credentials from a local JSON config file (kept out
+    of source control -- see README). Returns (telegram_token, telegram_chat_id,
+    discord_webhook_url, discord_summary_webhook_url), any of which may be
+    None if not configured. If
+    the file is missing or keys are blank/absent, the corresponding value is
+    None and notifications for that target are simply skipped; this is not an
+    error since all notification targets are optional.
 
     To set this up:
       1. In Telegram, message @BotFather, send /newbot, follow the prompts.
@@ -166,20 +170,33 @@ def load_telegram_config(path: str = CONFIG_PATH) -> tuple:
       3. Visit https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates in a
          browser (with your real token in place of <YOUR_TOKEN>) and look
          for "chat":{"id": ...} in the JSON response -- that's your chat ID.
-      4. Copy config.json.example to config.json and fill in both values.
+      4. For Discord, create an Incoming Webhook in your channel's settings
+         and paste the full URL into discord_webhook_url.
+      5. Copy config.json.example to config.json and fill in the values you want.
     """
     if not os.path.exists(path):
-        return None, None
+        return None, None, None
     try:
         with open(path, "r", encoding="utf-8") as f:
             config = json.load(f)
     except (json.JSONDecodeError, OSError) as exc:
-        print(f"Warning: couldn't read {path} ({exc}); Telegram notifications disabled.")
-        return None, None
+        print(f"Warning: couldn't read {path} ({exc}); notifications disabled.")
+        return None, None, None
 
     token = config.get("telegram_bot_token") or None
     chat_id = config.get("telegram_chat_id") or None
-    return token, chat_id
+    if not config.get("telegram_enabled", True):
+        token = chat_id = None
+
+    discord_webhook_url = config.get("discord_webhook_url") or None
+    if not config.get("discord_alerts_enabled", True):
+        discord_webhook_url = None
+
+    discord_summary_webhook_url = config.get("discord_daily_summary_webhook_url") or None
+    if not config.get("discord_daily_summary_enabled", True):
+        discord_summary_webhook_url = None
+
+    return token, chat_id, discord_webhook_url, discord_summary_webhook_url
 
 
 def send_telegram_message(text: str, bot_token: str, chat_id: str) -> bool:
@@ -193,7 +210,7 @@ def send_telegram_message(text: str, bot_token: str, chat_id: str) -> bool:
         return False
 
     url = TELEGRAM_API_URL_TEMPLATE.format(token=bot_token)
-    payload = {"chat_id": chat_id, "text": text}
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
 
     try:
         response = requests.post(url, json=payload, timeout=15)
@@ -205,6 +222,33 @@ def send_telegram_message(text: str, bot_token: str, chat_id: str) -> bool:
         return True
     except requests.RequestException as exc:
         print(f"Failed to send Telegram notification: {exc}")
+        return False
+
+
+def html_to_discord(text: str) -> str:
+    """Converts the HTML links we use for Telegram into Discord markdown links."""
+    return re.sub(r'<a href="([^"]+)">([^<]+)</a>', r'[\2](\1)', text)
+
+
+def send_discord_message(text: str, webhook_url: str) -> bool:
+    """
+    Sends a message to a Discord channel via an incoming webhook. Returns True
+    on success, False on failure -- never raises, same contract as
+    send_telegram_message. Does nothing (and returns False) if webhook_url is falsy.
+    """
+    if not webhook_url:
+        return False
+
+    try:
+        response = requests.post(
+            webhook_url,
+            json={"content": html_to_discord(text)},
+            timeout=15,
+        )
+        response.raise_for_status()
+        return True
+    except requests.RequestException as exc:
+        print(f"Failed to send Discord notification: {exc}")
         return False
 
 
@@ -259,7 +303,9 @@ def classify_slice(slice_data: dict) -> str:
     if is_blocked:
         return "BLOCKED — closed by park (not a guest booking)"
     if lock:
-        return f"PENDING UNLOCK — becomes bookable at {lock}"
+        if datetime.fromisoformat(lock).hour == 8:
+            return f"PENDING UNLOCK — becomes bookable at {lock}"
+        return f"BOOKED — non-8am unlock ({lock})"
     if reservation_id:
         return "BOOKED — reserved, no unlock scheduled"
     return "UNAVAILABLE — reason unclear from data"
@@ -278,6 +324,11 @@ def is_premium_site(full_name: str) -> bool:
     example: "Premium Campsite #161"). Case-insensitive substring match.
     """
     return "premium" in (full_name or "").lower()
+
+
+def is_weekend_night(date_str: str) -> bool:
+    """True if the night is a Friday or Saturday (weekday 4 or 5)."""
+    return datetime.fromisoformat(date_str).weekday() in (4, 5)
 
 
 def parse_mmddyyyy(raw: str) -> date:
@@ -337,7 +388,8 @@ def prompt_for_date_range() -> tuple:
 
 
 def check_facility(
-    facility_id: int, label: str, start: date, end: date, premium_only: bool = False
+    facility_id: int, label: str, start: date, end: date,
+    premium_only: bool = False, weekends_only: bool = False, park_id: int = 0,
 ) -> tuple:
     """
     Runs the full grid-search + classification flow for one facility.
@@ -409,6 +461,9 @@ def check_facility(
         # that actually have something worth showing (when filtering).
         site_lines = []
         for date_key in sorted(slices.keys()):
+            if weekends_only and not is_weekend_night(date_key):
+                continue
+
             slice_data = slices[date_key]
             status = classify_slice(slice_data)
             night_date = slice_data.get("Date", date_key)
@@ -426,6 +481,8 @@ def check_facility(
                         "full_name": full_name,
                         "night_date": night_date,
                         "status": status,
+                        "facility_id": facility_id,
+                        "park_id": park_id,
                     }
                 )
 
@@ -456,7 +513,7 @@ def build_telegram_summary(all_hits: list, start: date, end: date) -> str:
     found across every facility. Groups by facility label for readability.
     """
     lines = [
-        f"🏕 Campsite alert: {len(all_hits)} actionable night(s) found",
+        f"🏕 Campsite alert: {len(all_hits)} night(s) found",
         f"({start.strftime('%m-%d-%Y')} to {end.strftime('%m-%d-%Y')})",
         "",
     ]
@@ -466,7 +523,9 @@ def build_telegram_summary(all_hits: list, start: date, end: date) -> str:
         hits_by_label.setdefault(hit["label"], []).append(hit)
 
     for label, hits in hits_by_label.items():
-        lines.append(f"📍 {label}")
+        first = hits[0]
+        url = f"https://reservecalifornia.com/park/{first['park_id']}/{first['facility_id']}"
+        lines.append(f'📍 <a href="{url}">{label}</a>')
         for hit in hits:
             lines.append(
                 f"  Site {hit['short_name']} ({hit['full_name']}) "
@@ -475,6 +534,86 @@ def build_telegram_summary(all_hits: list, start: date, end: date) -> str:
         lines.append("")
 
     return "\n".join(lines).strip()
+
+
+def build_daily_summary_message(notified_log: dict) -> str:
+    """
+    Builds a Telegram message listing every site in the notified log that
+    (a) was last seen today and (b) unlocks tomorrow at 8am. Intended to be
+    sent once per day at 9pm so the user knows what to watch for at 8am.
+    Returns an empty string if there's nothing worth reporting.
+    """
+    today = date.today()
+    tomorrow = date.fromordinal(today.toordinal() + 1)
+    tomorrow_prefix = tomorrow.strftime("%Y-%m-%d")
+
+    candidates = []
+    for entry in notified_log.values():
+        # Skip entries missing enriched fields (written before this change).
+        if not all(k in entry for k in ("label", "short_name", "full_name",
+                                         "facility_id", "park_id", "night_date")):
+            continue
+        if not entry.get("status", "").startswith("PENDING UNLOCK"):
+            continue
+        # Lock timestamp is embedded in the status string; check it's tomorrow.
+        if tomorrow_prefix not in entry["status"]:
+            continue
+        # Only include sites that were seen during today's runs.
+        last_seen_date = entry.get("last_seen", "")[:10]
+        if last_seen_date != today.isoformat():
+            continue
+        candidates.append(entry)
+
+    if not candidates:
+        return ""
+
+    candidates.sort(key=lambda e: (e["label"], e["night_date"]))
+
+    lines = [
+        f"🌅 Daily summary: {len(candidates)} site(s) unlock tomorrow at 8am",
+        f"({tomorrow.strftime('%m-%d-%Y')})",
+        "",
+    ]
+    by_label: dict = {}
+    for entry in candidates:
+        by_label.setdefault(entry["label"], []).append(entry)
+
+    for label, entries in by_label.items():
+        first = entries[0]
+        url = f"https://reservecalifornia.com/park/{first['park_id']}/{first['facility_id']}"
+        lines.append(f'📍 <a href="{url}">{label}</a>')
+        for entry in entries:
+            lines.append(
+                f"  Site {entry['short_name']} ({entry['full_name']}) "
+                f"— {entry['night_date']}"
+            )
+        lines.append("")
+
+    return "\n".join(lines).strip()
+
+
+def send_daily_summary(
+    notified_log: dict, telegram_token: Optional[str], telegram_chat_id: Optional[str],
+    discord_summary_webhook_url: Optional[str] = None,
+) -> None:
+    """
+    Builds and sends the 9pm daily summary to all configured targets.
+    Uses discord_summary_webhook_url (campscan-daily-summaries channel) rather
+    than the alerts webhook. Prints to console regardless of configuration.
+    """
+    message = build_daily_summary_message(notified_log)
+    if not message:
+        print("Daily summary: nothing unlocking tomorrow at 8am.")
+        return
+
+    print("\nDaily summary:")
+    print(message)
+    if telegram_token and telegram_chat_id:
+        sent = send_telegram_message(message, telegram_token, telegram_chat_id)
+        print("Daily summary sent via Telegram." if sent else "Daily summary Telegram send failed.")
+    if discord_summary_webhook_url:
+        sent = send_discord_message(message, discord_summary_webhook_url)
+        print("Daily summary sent via Discord." if sent else "Daily summary Discord send failed.")
 
 
 def hit_key(hit: dict) -> str:
@@ -547,6 +686,12 @@ def filter_new_hits(all_hits: list, notified_log: dict) -> list:
             "status": hit["status"],
             "first_notified": previous["first_notified"] if previous else now_iso,
             "last_seen": now_iso,
+            "label": hit["label"],
+            "short_name": hit["short_name"],
+            "full_name": hit["full_name"],
+            "night_date": hit["night_date"],
+            "facility_id": hit["facility_id"],
+            "park_id": hit["park_id"],
         }
 
     return new_hits
@@ -568,6 +713,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--end-date",
         help="End of date range, format MM-DD-YYYY. Must be paired with --start-date.",
+    )
+    parser.add_argument(
+        "--weekends-only",
+        action="store_true",
+        default=False,
+        help=(
+            "Only report Friday and Saturday nights. "
+            "Weeknights are skipped and excluded from the scanned-night count."
+        ),
+    )
+    parser.add_argument(
+        "--all-sites",
+        action="store_true",
+        default=False,
+        help=(
+            "Disable the per-facility Premium-only filter and show all "
+            "available sites. By default only sites whose name contains "
+            "'Premium' are reported."
+        ),
     )
     parser.add_argument(
         "--scan-interval",
@@ -621,7 +785,9 @@ def resolve_date_range(args: argparse.Namespace) -> tuple:
 
 
 def run_once(
-    start: date, end: date, telegram_token: Optional[str], telegram_chat_id: Optional[str]
+    start: date, end: date, telegram_token: Optional[str], telegram_chat_id: Optional[str],
+    all_sites: bool = False, weekends_only: bool = False,
+    discord_webhook_url: Optional[str] = None,
 ) -> None:
     """
     Runs a single full check across all FACILITIES for the given date
@@ -635,9 +801,9 @@ def run_once(
     grand_total_nights = 0
     all_hits = []
 
-    for facility_id, label, premium_only in FACILITIES:
+    for facility_id, label, premium_only, park_id in FACILITIES:
         hit_details, nights_scanned = check_facility(
-            facility_id, label, start, end, premium_only
+            facility_id, label, start, end, premium_only and not all_sites, weekends_only, park_id
         )
         grand_total_nights += nights_scanned
         all_hits.extend(hit_details)
@@ -667,40 +833,43 @@ def run_once(
         )
 
     if new_hits:
+        message = build_telegram_summary(new_hits, start, end)
+        notified_any = False
         if telegram_token and telegram_chat_id:
-            message = build_telegram_summary(new_hits, start, end)
-            sent = send_telegram_message(message, telegram_token, telegram_chat_id)
-            if sent:
+            if send_telegram_message(message, telegram_token, telegram_chat_id):
                 print("Telegram notification sent.")
+                notified_any = True
             else:
-                print(
-                    "Telegram notification was NOT sent (see error above, "
-                    f"if any). Check {CONFIG_PATH}."
-                )
-        else:
+                print(f"Telegram notification failed. Check {CONFIG_PATH}.")
+        if discord_webhook_url:
+            if send_discord_message(message, discord_webhook_url):
+                print("Discord notification sent.")
+                notified_any = True
+            else:
+                print("Discord notification failed.")
+        if not notified_any and not telegram_token and not discord_webhook_url:
             print(
-                f"(Telegram notifications are not configured -- create "
-                f"{CONFIG_PATH} with your bot token and chat ID to get a "
-                f"push notification instead of just console output. See "
-                f"{CONFIG_PATH}.example.)"
+                f"(No notification targets configured -- add credentials to "
+                f"{CONFIG_PATH} to get push notifications. See {CONFIG_PATH}.example.)"
             )
     elif all_hits:
-        print("All hits this run were already notified about previously -- skipping Telegram.")
+        print("All hits this run were already notified about previously -- skipping notifications.")
 
 
 def main() -> None:
     args = parse_args()
     start, end = resolve_date_range(args)
-    telegram_token, telegram_chat_id = load_telegram_config()
+    telegram_token, telegram_chat_id, discord_webhook_url, discord_summary_webhook_url = load_notification_config()
 
     if args.scan_interval is None:
         # Normal one-shot run.
-        run_once(start, end, telegram_token, telegram_chat_id)
+        run_once(start, end, telegram_token, telegram_chat_id, args.all_sites, args.weekends_only, discord_webhook_url)
         return
 
     # Looping mode: re-run on a fixed interval until Ctrl+C.
     interval_seconds = args.scan_interval * 60
     run_count = 0
+    last_summary_date: Optional[date] = None
     print(
         f"Looping mode: checking every {args.scan_interval} minute(s). "
         f"Press Ctrl+C to stop.\n"
@@ -717,13 +886,23 @@ def main() -> None:
             print(f"{'@' * 72}\n")
 
             try:
-                run_once(start, end, telegram_token, telegram_chat_id)
+                run_once(start, end, telegram_token, telegram_chat_id, args.all_sites, args.weekends_only, discord_webhook_url)
             except Exception as exc:
                 # A single bad run (e.g. an unexpected exception somewhere
                 # in parsing a malformed response) shouldn't kill the whole
                 # long-running loop -- log it and try again next interval.
                 print(f"\nRun #{run_count} failed with an unexpected error: {exc}")
                 print("Will try again at the next scheduled interval.\n")
+
+            # Fire the daily summary once per day at or after 9pm local time.
+            now = datetime.now()
+            today = now.date()
+            if now.hour >= 21 and last_summary_date != today:
+                print(f"\n{'~' * 72}")
+                print("9pm daily summary check:")
+                send_daily_summary(load_notified_log(), telegram_token, telegram_chat_id, discord_summary_webhook_url)
+                print(f"{'~' * 72}")
+                last_summary_date = today
 
             print(
                 f"\nSleeping {args.scan_interval} minute(s) until the next "
