@@ -390,6 +390,7 @@ def prompt_for_date_range() -> tuple:
 def check_facility(
     facility_id: int, label: str, start: date, end: date,
     premium_only: bool = False, weekends_only: bool = False, park_id: int = 0,
+    unlocks_today: bool = False,
 ) -> tuple:
     """
     Runs the full grid-search + classification flow for one facility.
@@ -465,6 +466,12 @@ def check_facility(
                 continue
 
             slice_data = slices[date_key]
+
+            if unlocks_today:
+                lock = slice_data.get("Lock")
+                if lock and datetime.fromisoformat(lock).date() != date.today():
+                    continue
+
             status = classify_slice(slice_data)
             night_date = slice_data.get("Date", date_key)
             total_nights_scanned += 1
@@ -708,11 +715,17 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--start-date",
-        help="Start of date range, format MM-DD-YYYY. Must be paired with --end-date.",
+        help="Start of date range, format MM-DD-YYYY. Must be paired with --end-date. Mutually exclusive with --start-today.",
+    )
+    parser.add_argument(
+        "--start-today",
+        action="store_true",
+        default=False,
+        help="Use today's date as the start of the range. Must be paired with --end-date. Mutually exclusive with --start-date.",
     )
     parser.add_argument(
         "--end-date",
-        help="End of date range, format MM-DD-YYYY. Must be paired with --start-date.",
+        help="End of date range, format MM-DD-YYYY. Must be paired with --start-date or --start-today.",
     )
     parser.add_argument(
         "--weekends-only",
@@ -721,6 +734,15 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Only report Friday and Saturday nights. "
             "Weeknights are skipped and excluded from the scanned-night count."
+        ),
+    )
+    parser.add_argument(
+        "--unlocks-today",
+        action="store_true",
+        default=False,
+        help=(
+            "Only report PENDING UNLOCK sites whose lock releases today. "
+            "Sites unlocking on future dates are skipped. OPEN sites are unaffected."
         ),
     )
     parser.add_argument(
@@ -747,14 +769,17 @@ def parse_args() -> argparse.Namespace:
     )
     args = parser.parse_args()
 
-    if bool(args.start_date) != bool(args.end_date):
-        parser.error("--start-date and --end-date must be provided together.")
+    if args.start_date and args.start_today:
+        parser.error("--start-date and --start-today are mutually exclusive.")
 
-    if args.scan_interval is not None and not (args.start_date and args.end_date):
+    has_start = bool(args.start_date) or args.start_today
+    if has_start != bool(args.end_date):
+        parser.error("--end-date is required when --start-date or --start-today is given.")
+
+    if args.scan_interval is not None and not has_start:
         parser.error(
-            "--scan-interval requires --start-date and --end-date as well "
-            "(there's no one to answer the interactive date prompt on a "
-            "repeating loop)."
+            "--scan-interval requires --start-date (or --start-today) and --end-date "
+            "(there's no one to answer the interactive date prompt on a repeating loop)."
         )
 
     return args
@@ -766,9 +791,9 @@ def resolve_date_range(args: argparse.Namespace) -> tuple:
     (--start-date / --end-date, both MM-DD-YYYY) for non-interactive runs,
     or by falling back to the interactive prompt if neither is given.
     """
-    if args.start_date and args.end_date:
+    if args.start_today or args.start_date:
         try:
-            start = parse_mmddyyyy(args.start_date)
+            start = date.today() if args.start_today else parse_mmddyyyy(args.start_date)
             end = parse_mmddyyyy(args.end_date)
         except ValueError as exc:
             print(f"Couldn't parse date: {exc}. Expected format MM-DD-YYYY.")
@@ -787,7 +812,7 @@ def resolve_date_range(args: argparse.Namespace) -> tuple:
 def run_once(
     start: date, end: date, telegram_token: Optional[str], telegram_chat_id: Optional[str],
     all_sites: bool = False, weekends_only: bool = False,
-    discord_webhook_url: Optional[str] = None,
+    discord_webhook_url: Optional[str] = None, unlocks_today: bool = False,
 ) -> None:
     """
     Runs a single full check across all FACILITIES for the given date
@@ -803,7 +828,7 @@ def run_once(
 
     for facility_id, label, premium_only, park_id in FACILITIES:
         hit_details, nights_scanned = check_facility(
-            facility_id, label, start, end, premium_only and not all_sites, weekends_only, park_id
+            facility_id, label, start, end, premium_only and not all_sites, weekends_only, park_id, unlocks_today
         )
         grand_total_nights += nights_scanned
         all_hits.extend(hit_details)
@@ -863,7 +888,7 @@ def main() -> None:
 
     if args.scan_interval is None:
         # Normal one-shot run.
-        run_once(start, end, telegram_token, telegram_chat_id, args.all_sites, args.weekends_only, discord_webhook_url)
+        run_once(start, end, telegram_token, telegram_chat_id, args.all_sites, args.weekends_only, discord_webhook_url, args.unlocks_today)
         return
 
     # Looping mode: re-run on a fixed interval until Ctrl+C.
@@ -886,7 +911,7 @@ def main() -> None:
             print(f"{'@' * 72}\n")
 
             try:
-                run_once(start, end, telegram_token, telegram_chat_id, args.all_sites, args.weekends_only, discord_webhook_url)
+                run_once(start, end, telegram_token, telegram_chat_id, args.all_sites, args.weekends_only, discord_webhook_url, args.unlocks_today)
             except Exception as exc:
                 # A single bad run (e.g. an unexpected exception somewhere
                 # in parsing a malformed response) shouldn't kill the whole
